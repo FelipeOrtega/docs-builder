@@ -18,6 +18,10 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from webdriver_manager.chrome import ChromeDriverManager
+from duckduckgo_search import DDGS
+
+NOTAS_SHARP = ['C', 'C#', 'D', 'D#', 'E', 'F', 'F#', 'G', 'G#', 'A', 'A#', 'B']
+ENHARMONICOS = {'Db': 'C#', 'Eb': 'D#', 'Fb': 'E', 'Gb': 'F#', 'Ab': 'G#', 'Bb': 'A#', 'Cb': 'B'}
 
 
 def criar_driver():
@@ -38,9 +42,70 @@ def criar_driver():
     return driver
 
 
-def extrair_cifra(url: str, driver=None) -> Tuple[str, str, str]:
+def buscar_url_cifraclub(nome_musica: str) -> str | None:
     """
-    Extrai o título, artista e cifra de uma página do Cifra Club.
+    Busca a URL de uma música no CifraClub via DuckDuckGo.
+
+    Args:
+        nome_musica: Nome da música (e opcionalmente o artista)
+
+    Returns:
+        URL do CifraClub ou None se não encontrada
+    """
+    try:
+        with DDGS() as ddgs:
+            results = list(ddgs.text(f"site:cifraclub.com.br {nome_musica}", max_results=5))
+            for r in results:
+                if 'cifraclub.com.br' in r.get('href', ''):
+                    return r['href']
+    except Exception as e:
+        print(f"  ⚠️ Erro na busca: {e}")
+    return None
+
+
+def transpor_acorde(acorde: str, semitons: int) -> str:
+    """
+    Transpõe um único acorde pelo número de semitons especificado.
+    """
+    match = re.match(r'^([A-G][#b]?)(.*)', acorde)
+    if not match:
+        return acorde
+    nota_raiz = match.group(1)
+    sufixo = match.group(2)
+    nota_raiz = ENHARMONICOS.get(nota_raiz, nota_raiz)
+    if nota_raiz not in NOTAS_SHARP:
+        return acorde
+    idx = NOTAS_SHARP.index(nota_raiz)
+    nova_nota = NOTAS_SHARP[(idx + semitons) % 12]
+    return nova_nota + sufixo
+
+
+def transpor_cifra(cifra: str, semitons: int) -> str:
+    """
+    Transpõe todos os acordes (no formato [ACORDE]) de uma cifra.
+    """
+    if semitons == 0:
+        return cifra
+
+    def substituir_acorde(match):
+        acorde = match.group(1)
+        return f'[{transpor_acorde(acorde, semitons)}]'
+
+    return re.sub(r'\[([^\]]+)\]', substituir_acorde, cifra)
+
+
+def calcular_novo_tom(tom_atual: str, semitons: int) -> str:
+    """
+    Calcula o novo tom após a transposição.
+    """
+    tom_limpo = tom_atual.split('/')[0].rstrip('m').strip()
+    resultado = transpor_acorde(tom_limpo, semitons)
+    return resultado if resultado != tom_limpo or semitons == 0 else tom_atual
+
+
+def extrair_cifra(url: str, driver=None) -> Tuple[str, str, str, str]:
+    """
+    Extrai o título, artista, cifra e tom de uma página do Cifra Club.
     Usa Selenium para aguardar o carregamento dinâmico do tom (key).
 
     Args:
@@ -48,7 +113,7 @@ def extrair_cifra(url: str, driver=None) -> Tuple[str, str, str]:
         driver: Instância do Selenium WebDriver (opcional)
 
     Returns:
-        Tupla com (titulo, artista, cifra)
+        Tupla com (titulo, artista, cifra, tom)
     """
     fechar_driver = False
 
@@ -81,6 +146,10 @@ def extrair_cifra(url: str, driver=None) -> Tuple[str, str, str]:
         artista_elem = soup.find('h2', class_='t3')
         artista = artista_elem.get_text(strip=True) if artista_elem else "Artista não encontrado"
 
+        # Extrair o tom da música
+        tom_elem = soup.find('b', class_='cifra_tom')
+        tom = tom_elem.get_text(strip=True) if tom_elem else '?'
+
         # Extrair a cifra (está dentro de <pre> na div cifra_cnt)
         cifra_container = soup.find('div', class_='cifra_cnt')
         if cifra_container:
@@ -95,10 +164,10 @@ def extrair_cifra(url: str, driver=None) -> Tuple[str, str, str]:
         else:
             cifra = "Container da cifra não encontrado"
 
-        return titulo, artista, cifra
+        return titulo, artista, cifra, tom
 
     except Exception as e:
-        return "Erro", "Erro", f"Erro ao acessar a página: {str(e)}"
+        return "Erro", "Erro", f"Erro ao acessar a página: {str(e)}", "?"
 
     finally:
         if fechar_driver and driver:
@@ -392,7 +461,7 @@ def processar_links(links: List[str], formato: str = "ambos") -> None:
 
         for i, link in enumerate(links, 1):
             print(f"[{i}/{len(links)}] Extraindo: {link}")
-            titulo, artista, cifra = extrair_cifra(link, driver)
+            titulo, artista, cifra, _ = extrair_cifra(link, driver)
 
             if titulo != "Erro":
                 print(f"    ✅ {titulo} - {artista}")
@@ -423,29 +492,145 @@ def processar_links(links: List[str], formato: str = "ambos") -> None:
         print("\n❌ Nenhuma cifra foi extraída com sucesso.")
 
 
+def workflow_interativo(lista_musicas: List[str], formato: str = "docx") -> None:
+    """
+    Workflow interativo: busca cifras por nome, permite confirmar e transpor o tom.
+
+    Args:
+        lista_musicas: Lista de nomes de músicas a buscar
+        formato: "txt", "html", "docx" ou "ambos"
+    """
+    cifras = []
+    driver = None
+
+    print(f"\n🎸 Iniciando workflow para {len(lista_musicas)} músicas\n")
+    print("⏳ Iniciando navegador...")
+
+    try:
+        driver = criar_driver()
+        print("✅ Navegador iniciado!\n")
+        print("=" * 60)
+
+        for i, nome_musica in enumerate(lista_musicas, 1):
+            print(f"\n[{i}/{len(lista_musicas)}] 🔍 Buscando: \"{nome_musica}\"")
+
+            url = buscar_url_cifraclub(nome_musica)
+
+            if url:
+                print(f"    → URL encontrada: {url}")
+            else:
+                print(f"    ⚠️ Não encontrada automaticamente.")
+                url_manual = input("    Cole a URL manualmente (ou Enter para pular): ").strip()
+                if not url_manual:
+                    print(f"    ❌ Pulando '{nome_musica}'")
+                    continue
+                url = url_manual
+
+            print(f"    → Extraindo cifra...")
+            titulo, artista, cifra, tom = extrair_cifra(url, driver)
+
+            if titulo == "Erro":
+                print(f"    ❌ Erro ao extrair cifra")
+                continue
+
+            # Mostrar preview
+            print(f"\n{'─'*60}")
+            print(f"  🎵 {titulo} — {artista}")
+            print(f"  Tom original: {tom}")
+            print(f"{'─'*60}")
+            linhas = cifra.strip().split('\n')
+            for linha in linhas[:20]:
+                print(f"  {linha}")
+            if len(linhas) > 20:
+                print(f"  ... (+{len(linhas)-20} linhas)")
+            print(f"{'─'*60}")
+
+            # Confirmação
+            confirmar = input(f"\n  ✅ Esta é a cifra correta? (s/n) [Enter = sim]: ").strip().lower()
+            if confirmar == 'n':
+                url_manual = input("  Cole a URL correta (ou Enter para pular): ").strip()
+                if not url_manual:
+                    print(f"  ❌ Pulando '{nome_musica}'")
+                    continue
+                titulo, artista, cifra, tom = extrair_cifra(url_manual, driver)
+                if titulo == "Erro":
+                    print(f"  ❌ Erro ao extrair. Pulando.")
+                    continue
+
+            # Transposição de tom
+            print(f"\n  🎸 Tom atual: {tom}")
+            print(f"  Tons disponíveis:")
+            tom_limpo = tom.split('/')[0].strip()
+            tom_norm = ENHARMONICOS.get(tom_limpo, tom_limpo)
+            try:
+                idx_atual = NOTAS_SHARP.index(tom_norm)
+            except ValueError:
+                idx_atual = -1
+
+            print(f"    [0] Manter em {tom} (original)")
+            for st in range(1, 12):
+                if idx_atual >= 0:
+                    novo = NOTAS_SHARP[(idx_atual + st) % 12]
+                    sinal = f"+{st}"
+                    print(f"    [{st}] {novo} ({sinal} semitom{'s' if st > 1 else ''})")
+                else:
+                    print(f"    [{st}] +{st} semitons")
+
+            escolha = input(f"\n  Escolha o tom (0-11) ou semitons (+/-) [Enter = 0]: ").strip()
+
+            semitons = 0
+            if escolha and escolha != '0':
+                try:
+                    val = int(escolha)
+                    if 0 <= val <= 11:
+                        semitons = val
+                    else:
+                        semitons = val  # semitons direto
+                except ValueError:
+                    print(f"  ⚠️ Entrada inválida, mantendo tom original")
+
+            if semitons != 0:
+                cifra = transpor_cifra(cifra, semitons)
+                novo_tom = calcular_novo_tom(tom, semitons) if idx_atual >= 0 else f"{tom}+{semitons}"
+                print(f"  🎵 Transposto para: {novo_tom}")
+            else:
+                print(f"  🎵 Tom mantido: {tom}")
+
+            cifras.append((titulo, artista, cifra))
+            print(f"  ✅ Adicionado!")
+
+    finally:
+        if driver:
+            driver.quit()
+            print("\n🔒 Navegador fechado.")
+
+    if cifras:
+        print(f"\n{'='*60}")
+        print(f"📝 Gerando documento(s) com {len(cifras)} música(s)...")
+        if formato in ["txt", "ambos"]:
+            gerar_documento_txt(cifras)
+        if formato in ["html", "ambos"]:
+            gerar_documento_html(cifras)
+        if formato in ["docx", "ambos"]:
+            gerar_documento_docx(cifras)
+        print(f"✅ Concluído!")
+    else:
+        print("\n❌ Nenhuma cifra processada.")
+
+
 def main():
     """
-    Função principal - exemplo de uso.
+    Função principal — usa o workflow interativo por nome de música.
     """
-    # Lista de links do Cifra Club para processar
-    links = [
-        "https://www.cifraclub.com.br/catolicas/eis-me-aqui-senhor/",
-        "https://www.cifraclub.com.br/flavio-vitor-jr/enquanto-eu-te-adoro-3/#key=3",
-        "https://www.cifraclub.com.br/adriana/guardioes/#font=19",
-        "https://www.cifraclub.com.br/comunidade-catolica-shalom/muito-perdoais/#key=3",
-        "https://www.cifraclub.com.br/comunidade-catolica-shalom/gloria-na-danca-da-vida/",
-        "https://www.cifraclub.com.br/banda-capella/aleluia/simplificada.html",
-        "https://www.cifraclub.com.br/simone-medeiros/voce-aceita/#font=16",
-        "https://www.cifraclub.com.br/ministerio-amor-e-adoracao/pao-e-vinho/simplificada.html",
-        "https://www.cifraclub.com.br/ministerio-agua-viva/santo/",
-        "https://www.cifraclub.com.br/frei-gilson/cordeiro/#font=16",
-        "https://www.cifraclub.com.br/toca-de-assis/rumo-ao-altar/#font=16",
-        "https://www.cifraclub.com.br/frei-gilson/minha-familia-e-uma-bencao/#font=19&key=7",
+    musicas = [
+        "Eis-me Aqui Senhor Católicas",
+        "Enquanto Eu Te Adoro Flávio Vitor",
+        "Santo Ministério Água Viva",
+        # Adicione mais músicas aqui
     ]
 
-    # Processar os links e gerar documentos
-    # Opções de formato: "txt", "html", "docx" ou "ambos"
-    processar_links(links, formato="docx")
+    # Formato: "docx", "txt", "html" ou "ambos"
+    workflow_interativo(musicas, formato="docx")
 
 
 if __name__ == "__main__":
